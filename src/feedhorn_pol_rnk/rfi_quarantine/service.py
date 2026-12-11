@@ -111,33 +111,75 @@ class RfiQuarantineService:
         return "CLEAN", base_w, "nominal", False
 
     def evaluate_batch(self, encoded_vectors: Sequence[EncodedFeedVector]) -> QuarantineReport:
-        std_tsys = [
-            float(v.sys_temp_k_raw) for v in encoded_vectors
-            if _valid_phys(v.sys_temp_k_raw) and not self._policy.is_rare_band(v.band_code, v.is_mmwave_rare)
-        ] or [float(v.sys_temp_k_raw) for v in encoded_vectors if _valid_phys(v.sys_temp_k_raw)]
-        tsys_med, tsys_scale = compute_robust_mad_scale(std_tsys)
-
-        prelim, shard_tot, shard_bad = [], {}, {}
+        # Robust baselines and shard corruption ratios are scoped per task so that
+        # co-submitting another task (e.g. a rare mmWave long-tail task sharing the
+        # same feedhorn pool) cannot change a regular-band candidate's effective
+        # weight: mixed-run and solo-run weights stay identical.
+        task_ids = sorted({v.task_id for v in encoded_vectors})
+        task_index = {tid: idx for idx, tid in enumerate(task_ids)}
+        # One pass to collect standard-band tsys per task (fallback: any finite tsys).
+        std_by_task: dict[str, list[float]] = {tid: [] for tid in task_ids}
+        any_by_task: dict[str, list[float]] = {tid: [] for tid in task_ids}
         for vec in encoded_vectors:
+            if _valid_phys(vec.sys_temp_k_raw):
+                val = float(vec.sys_temp_k_raw)
+                any_by_task[vec.task_id].append(val)
+                if not self._policy.is_rare_band(vec.band_code, vec.is_mmwave_rare):
+                    std_by_task[vec.task_id].append(val)
+        # Compact parallel arrays replace the baseline dict; the tsys lists are
+        # released before the (larger) classification pass allocates its records.
+        baselines = [compute_robust_mad_scale(std_by_task[tid] or any_by_task[tid]) for tid in task_ids]
+        del std_by_task, any_by_task
+
+        # Integer-slot bookkeeping keeps the per-task isolation cheap: parallel
+        # arrays indexed by (task_slot, shard_slot) avoid per-candidate tuple keys.
+        shard_ids = sorted({v.shard_id for v in encoded_vectors})
+        shard_index = {sid: idx for idx, sid in enumerate(shard_ids)}
+        n_t, n_s = len(task_ids), len(shard_ids)
+        shard_tot = [0] * (n_t * n_s)
+        shard_bad = [0] * (n_t * n_s)
+
+        prelim: list[tuple[EncodedFeedVector, str, float, str, bool]] = []
+        for vec in encoded_vectors:
+            tsys_med, tsys_scale = baselines[task_index[vec.task_id]]
             status, eff_w, reason, is_rare = self._classify_single(vec, tsys_med, tsys_scale)
             prelim.append((vec, status, eff_w, reason, is_rare))
-            shard_tot[vec.shard_id] = shard_tot.get(vec.shard_id, 0) + 1
+            slot = task_index[vec.task_id] * n_s + shard_index[vec.shard_id]
+            shard_tot[slot] += 1
             if status == "QUARANTINED":
-                shard_bad[vec.shard_id] = shard_bad.get(vec.shard_id, 0) + 1
+                shard_bad[slot] += 1
 
-        bad_shards, summaries = set(), []
-        for sid in sorted(shard_tot):
-            tot, bad = shard_tot[sid], shard_bad.get(sid, 0)
-            ratio = bad / tot if tot else 0.0
-            is_bad = tot >= 2 and ratio >= self._policy.corrupt_shard_ratio_threshold
-            if is_bad:
-                bad_shards.add(sid)
-            summaries.append(ShardHealthSummary(sid, tot, bad, round(ratio, 6), is_bad))
+        # Corruption verdicts are per (task, shard); the reported health summaries
+        # stay aggregated per physical shard to preserve the public contract.
+        bad_slots = [False] * (n_t * n_s)
+        phys_tot = dict.fromkeys(shard_ids, 0)
+        phys_bad = dict.fromkeys(shard_ids, 0)
+        shard_has_bad_slot = [False] * n_s
+        for t_idx in range(n_t):
+            for s_idx, sid in enumerate(shard_ids):
+                slot = t_idx * n_s + s_idx
+                tot, bad = shard_tot[slot], shard_bad[slot]
+                if not tot:
+                    continue
+                phys_tot[sid] += tot
+                phys_bad[sid] += bad
+                if tot >= 2 and (bad / tot) >= self._policy.corrupt_shard_ratio_threshold:
+                    bad_slots[slot] = True
+                    shard_has_bad_slot[s_idx] = True
+        summaries = tuple(
+            ShardHealthSummary(
+                sid, phys_tot[sid], phys_bad[sid],
+                round(phys_bad[sid] / phys_tot[sid], 6) if phys_tot[sid] else 0.0,
+                shard_has_bad_slot[s_idx],
+            )
+            for s_idx, sid in enumerate(shard_ids)
+        )
 
         decisions, weight_map = [], {}
         counts = {"QUARANTINED": 0, "DOWNWEIGHTED": 0, "RARE_PRESERVED": 0, "CLEAN": 0}
         for vec, status, eff_w, reason, is_rare in prelim:
-            if vec.shard_id in bad_shards and not is_rare:
+            slot = task_index[vec.task_id] * n_s + shard_index[vec.shard_id]
+            if bad_slots[slot] and not is_rare:
                 status, eff_w, reason = "QUARANTINED", 0.0, f"corrupt_shard({vec.shard_id}):{reason}"
             eff_w = max(0.0, min(1.0, eff_w))
             weight_map[vec.candidate_id] = eff_w
@@ -145,6 +187,6 @@ class RfiQuarantineService:
             decisions.append(QuarantineDecision(vec.candidate_id, vec.task_id, vec.shard_id, status, vec.base_weight, eff_w, reason, is_rare))
 
         return QuarantineReport(
-            tuple(decisions), weight_map, tuple(summaries),
+            tuple(decisions), weight_map, summaries,
             counts["QUARANTINED"], counts["DOWNWEIGHTED"], counts["RARE_PRESERVED"], counts["CLEAN"],
         )

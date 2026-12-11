@@ -117,6 +117,32 @@ class ArrayLedgerService:
         row = self._conn.execute("SELECT * FROM rule_generations WHERE rule_gen = ?", (rule_gen,)).fetchone()
         return self._row_to_rule(row) if row is not None else None
 
+    def get_commit_receipt(self, commit_key: str) -> BatchCommitReceipt | None:
+        row = self._conn.execute("SELECT * FROM batch_commits WHERE commit_key = ?", (commit_key,)).fetchone()
+        if row is None:
+            return None
+        return BatchCommitReceipt(
+            row["commit_key"], row["batch_id"], row["rule_gen"],
+            int(row["version_num"]), int(row["checkpoint_id"]),
+            int(row["candidate_count"]), tuple(json.loads(row["shard_ids_json"])),
+            row["checksum"], True, row["status"],
+        )
+
+    def get_commit_checkpoint(self, commit_key: str) -> WeightCheckpointRecord | None:
+        row = self._conn.execute(
+            "SELECT wc.* FROM weight_checkpoints wc "
+            "JOIN batch_commits bc ON bc.checkpoint_id = wc.checkpoint_id "
+            "WHERE bc.commit_key = ?",
+            (commit_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return WeightCheckpointRecord(
+            int(row["checkpoint_id"]), row["rule_gen"], int(row["version_num"]),
+            tuple(Decimal(v) for v in json.loads(row["weights_json"])),
+            Decimal(row["bias_str"]), row["commit_key"], row["created_at"],
+        )
+
     def commit_batch_update(
         self,
         commit_key: str,

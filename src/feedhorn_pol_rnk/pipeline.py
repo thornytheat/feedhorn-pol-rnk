@@ -7,8 +7,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .array_ledger.contracts import BatchCommitReceipt, ShardRetractReceipt
-from .array_ledger.service import ArrayLedgerService
+from .array_ledger.contracts import BatchCommitReceipt, LedgerConflictError, RuleGenerationRecord, ShardRetractReceipt
+from .array_ledger.service import ArrayLedgerService, compute_commit_checksum
 from .band_encoder.service import BandEncoderService
 from .beam_reduce.service import BeamReduceService
 from .dish_catalog.contracts import FeedCandidate, ObservationTask, build_task_index
@@ -16,7 +16,7 @@ from .dish_catalog.service import DishCatalogService
 from .gain_parity.contracts import BenchmarkMetrics
 from .gain_parity.service import GainParityService, generate_synthetic_array_workload
 from .pol_ranker.contracts import RankerConfig, RankerStateSnapshot
-from .pol_ranker.service import PolRankerService
+from .pol_ranker.service import PolRankerService, RuleGenerationMismatchError
 from .rfi_quarantine.service import RfiQuarantineService
 
 
@@ -102,6 +102,20 @@ class ArrayRankingPipeline:
             "bias": str(rec.bias), "purge_count": snap.purge_count, "active": rec.active,
         }
 
+    def _resolve_target_rule(self, tasks: Sequence[ObservationTask]) -> RuleGenerationRecord:
+        epoch_gens = {str(t.epoch_gen).strip() for t in tasks}
+        if len(epoch_gens) != 1:
+            raise RuleGenerationMismatchError(
+                f"a single commit must target one rule generation, got epoch_gen={sorted(epoch_gens)}"
+            )
+        target_gen = next(iter(epoch_gens))
+        rule = self.ledger.get_rule(target_gen)
+        if rule is None:
+            raise RuleGenerationMismatchError(
+                f"epoch_gen={target_gen} is not registered; switch to it via /radio/rules before committing"
+            )
+        return rule
+
     def align_and_commit(
         self,
         tasks: Sequence[ObservationTask],
@@ -112,40 +126,100 @@ class ArrayRankingPipeline:
         mode: str = "micro_batch",
     ) -> AlignmentExecutionResult:
         active_rule = self.ledger.get_active_rule() or self.ledger.register_rule_generation(self.ranker.snapshot(), True)
+        target_rule = self._resolve_target_rule(tasks)
         task_map = build_task_index(tasks)
         plan = self.catalog.prepare_batch(tasks, candidates, batch_size=batch_size, mode=mode)
-        scale_state = self.encoder.fit_scale_state(task_map, plan.canonical_order)
-        encoded = self.encoder.encode_candidates(task_map, plan.canonical_order, scale_state)
+        _, encoded = self.encoder.fit_and_encode_by_task(
+            task_map, plan.canonical_order, retain_states=False
+        )
         q_report = self.quarantine.evaluate_batch(encoded)
         enc_map = {v.candidate_id: v for v in encoded}
-        pre_rankings = self.ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+        shard_ids = sorted({c.shard_id for c in plan.canonical_order})
 
         summaries = []
         for s_key, raw_slice in zip(plan.slice_keys, plan.slices):
             vecs = [enc_map[c.candidate_id] for c in raw_slice if c.candidate_id in enc_map]
             summaries.append(self.reducer.summarize_shard(vecs, weights_by_id=q_report, shard_key=s_key))
-            self.ranker.accumulate_microbatch(vecs, q_report.weight_map, s_key, active_rule.rule_gen)
-
         moments = self.reducer.finalize_moments(summaries)
-        before_snap = self.ranker.snapshot()
-        update_receipt = self.ranker.apply_accumulated_step()
-        shard_ids = sorted({c.shard_id for c in plan.canonical_order})
-        payload_fp = f"{moments.canonical_digest}:{mode}:{plan.audit.valid_count}"
+
+        # Fingerprint depends only on canonical content, never on the partition mode
+        # or arrival order, so re-splitting / shuffling the same batch retries idempotently.
+        payload_fp = f"{moments.canonical_digest}:{plan.audit.valid_count}"
+        expected_checksum = compute_commit_checksum(
+            batch_id, target_rule.rule_gen, shard_ids, plan.audit.valid_count,
+            (), Decimal(0), payload_fp,
+        )
+        existing_receipt = self.ledger.get_commit_receipt(commit_key)
+        if existing_receipt is not None:
+            if existing_receipt.checksum != expected_checksum:
+                raise LedgerConflictError(
+                    f"commit_key={commit_key} already committed with a different payload"
+                )
+            checkpoint = self.ledger.get_commit_checkpoint(commit_key)
+            replay_snap = RankerStateSnapshot(
+                existing_receipt.rule_gen, self.encoder.encoder_version,
+                checkpoint.weights if checkpoint is not None else target_rule.weights,
+                checkpoint.bias if checkpoint is not None else target_rule.bias,
+                existing_receipt.version_num - 1, self.ranker.snapshot().purge_count,
+            )
+            held_snap = self.ranker.snapshot()
+            try:
+                self.ranker.restore_snapshot(replay_snap)
+                pre_rankings = self.ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+                post_rankings = pre_rankings
+            finally:
+                self.ranker.restore_snapshot(held_snap)
+            rel_map = {c.candidate_id: c.relevance_grade for c in plan.canonical_order}
+            reconcile = self.parity.reconcile_rankings(pre_rankings, post_rankings, rel_map, cutoff_k=5)
+            serialized = {tid: [r.to_dict() for r in rows] for tid, rows in post_rankings.items()}
+            return AlignmentExecutionResult(
+                batch_id, existing_receipt.commit_key, existing_receipt.rule_gen, self.encoder.encoder_version,
+                mode, plan.audit.valid_count, plan.audit.masked_padding_count,
+                plan.audit.clipped_early_count + plan.audit.clipped_future_count,
+                q_report.quarantined_count, q_report.rare_preserved_count, moments.canonical_digest,
+                existing_receipt.version_num - 1, existing_receipt.version_num,
+                True, reconcile.ndcg_at_k, serialized,
+            )
+
+        is_active_gen = target_rule.rule_gen == active_rule.rule_gen
+        if is_active_gen:
+            step_ranker = self.ranker
+            before_snap = self.ranker.snapshot()
+        else:
+            # Late batch belonging to a previous generation: exercise that generation's
+            # own weights in an isolated ranker so the active in-memory model is untouched.
+            step_ranker = PolRankerService(
+                target_rule.rule_gen, target_rule.encoder_version,
+                initial_weights=target_rule.weights, initial_bias=target_rule.bias,
+                config=self.ranker.config,
+            )
+            step_ranker.restore_snapshot(
+                RankerStateSnapshot(
+                    target_rule.rule_gen, target_rule.encoder_version,
+                    target_rule.weights, target_rule.bias,
+                    max(0, target_rule.version_num - 1), 0,
+                )
+            )
+            before_snap = None
+
+        pre_rankings = step_ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+        for s_key, raw_slice in zip(plan.slice_keys, plan.slices):
+            vecs = [enc_map[c.candidate_id] for c in raw_slice if c.candidate_id in enc_map]
+            step_ranker.accumulate_microbatch(vecs, q_report.weight_map, s_key, target_rule.rule_gen)
+        update_receipt = step_ranker.apply_accumulated_step()
 
         try:
             commit_receipt: BatchCommitReceipt = self.ledger.commit_batch_update(
-                commit_key, batch_id, active_rule.rule_gen, active_rule.version_num,
+                commit_key, batch_id, target_rule.rule_gen, target_rule.version_num,
                 update_receipt.weights_after, update_receipt.bias_after,
                 shard_ids, plan.audit.valid_count, payload_fingerprint=payload_fp,
             )
         except Exception:
-            self.ranker.restore_snapshot(before_snap)
+            if before_snap is not None:
+                self.ranker.restore_snapshot(before_snap)
             raise
 
-        if commit_receipt.idempotent_replay:
-            self._sync_ranker_from_ledger()
-
-        post_rankings = self.ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
+        post_rankings = step_ranker.score_and_rank(encoded, effective_weights=q_report.weight_map)
         rel_map = {c.candidate_id: c.relevance_grade for c in plan.canonical_order}
         reconcile = self.parity.reconcile_rankings(pre_rankings, post_rankings, rel_map, cutoff_k=5)
         serialized = {tid: [r.to_dict() for r in rows] for tid, rows in post_rankings.items()}
@@ -154,7 +228,7 @@ class ArrayRankingPipeline:
             mode, plan.audit.valid_count, plan.audit.masked_padding_count,
             plan.audit.clipped_early_count + plan.audit.clipped_future_count,
             q_report.quarantined_count, q_report.rare_preserved_count, moments.canonical_digest,
-            self.ranker.snapshot().step_count, commit_receipt.version_num,
+            step_ranker.snapshot().step_count, commit_receipt.version_num,
             commit_receipt.idempotent_replay, reconcile.ndcg_at_k, serialized,
         )
 

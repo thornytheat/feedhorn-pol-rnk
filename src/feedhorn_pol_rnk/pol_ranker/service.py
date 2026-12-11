@@ -78,6 +78,10 @@ class PolRankerService:
         return self._rule_generation
 
     @property
+    def config(self) -> RankerConfig:
+        return self._config
+
+    @property
     def pending_shard_count(self) -> int:
         return len(self._pending_shards)
 

@@ -14,6 +14,12 @@ from .contracts import BandProfile, BandProfileRegistry, EncodedFeedVector, Enco
 
 DEFAULT_SENTINELS = (-999.0, -9999.0, 999999.0)
 SCALE_CLIP_BOUND = 12.0
+# Shared singleton tuples: every zero-variance dimension reuses these instead of
+# allocating fresh tuples per task, keeping per-task scaler states compact.
+_ZERO_MEANS: tuple[float, ...] = (0.0,) * len(FEATURE_NAMES)
+_UNIT_STDS: tuple[float, ...] = (1.0,) * len(FEATURE_NAMES)
+_ALL_ZERO_VAR: tuple[bool, ...] = (True,) * len(FEATURE_NAMES)
+_NO_ZERO_VAR: tuple[bool, ...] = (False,) * len(FEATURE_NAMES)
 
 
 def load_band_registry(config_path: Path | None = None) -> BandProfileRegistry:
@@ -127,25 +133,22 @@ class BandEncoderService:
     def encoder_version(self) -> str:
         return self._registry.encoder_version
 
-    def fit_scale_state(
+    def _fit_state_from_raw(
         self,
-        tasks: Mapping[str, ObservationTask],
-        reference_candidates: Sequence[FeedCandidate],
+        raw_records: Sequence[tuple[tuple[float, ...], tuple[bool, ...]]],
     ) -> EncoderScaleState:
+        """Fit a scaler from already-extracted (raw_features, valid_mask) records."""
         dim = len(FEATURE_NAMES)
         cols: list[list[Decimal]] = [[] for _ in range(dim)]
         cal_count = 0
-        for item in reference_candidates:
-            task = tasks.get(item.task_id)
-            if task is None or item.is_padding:
-                continue
-            raw_vec, mask, _, _ = extract_raw_features(item, task, self._registry)
+        for raw_vec, mask in raw_records:
             cal_count += 1
             for idx in range(dim):
                 if mask[idx]:
                     cols[idx].append(Decimal(str(raw_vec[idx])))
 
         means, stds, zero_flags = [], [], []
+        any_zero_var = False
         with localcontext() as ctx:
             ctx.prec = 50
             for vals in cols:
@@ -153,6 +156,7 @@ class BandEncoderService:
                     means.append(0.0)
                     stds.append(1.0)
                     zero_flags.append(True)
+                    any_zero_var = True
                     continue
                 n_dec = Decimal(len(vals))
                 anchor = vals[0]
@@ -165,10 +169,115 @@ class BandEncoderService:
                 means.append(float(mean_dec))
                 stds.append(1.0 if is_zero else float(std_dec))
                 zero_flags.append(is_zero)
+                any_zero_var = any_zero_var or is_zero
+        if not any_zero_var:
+            zero_tuple = _NO_ZERO_VAR
+        elif all(zero_flags):
+            zero_tuple = _ALL_ZERO_VAR
+        else:
+            zero_tuple = tuple(zero_flags)
+        if not means:
+            means_tuple, stds_tuple = _ZERO_MEANS, _UNIT_STDS
+        else:
+            means_tuple, stds_tuple = tuple(means), tuple(stds)
         return EncoderScaleState(
             self._registry.encoder_version, FEATURE_NAMES,
-            tuple(means), tuple(stds), tuple(zero_flags), cal_count,
+            means_tuple, stds_tuple, zero_tuple, cal_count,
         )
+
+    def fit_scale_state(
+        self,
+        tasks: Mapping[str, ObservationTask],
+        reference_candidates: Sequence[FeedCandidate],
+    ) -> EncoderScaleState:
+        """Fit a scaler over the full calibration set (single-task domain contract).
+
+        For a batch spanning multiple observation tasks, prefer
+        :meth:`fit_scale_states_by_task` so each task keeps the exact same scaler
+        it would obtain in a solo run and cross-task telemetry cannot drift the
+        leaderboard.
+        """
+        records = []
+        for item in reference_candidates:
+            task = tasks.get(item.task_id)
+            if task is None or item.is_padding:
+                continue
+            raw_vec, mask, _, _ = extract_raw_features(item, task, self._registry)
+            records.append((raw_vec, mask))
+        return self._fit_state_from_raw(records)
+
+    def fit_scale_states_by_task(
+        self,
+        tasks: Mapping[str, ObservationTask],
+        reference_candidates: Sequence[FeedCandidate],
+    ) -> dict[str, EncoderScaleState]:
+        """Fit one independent scaler per task_id, making mixed and solo runs identical."""
+        task_slots = tuple(dict.fromkeys(
+            item.task_id for item in reference_candidates
+            if item.task_id in tasks and not item.is_padding
+        ))
+        states: dict[str, EncoderScaleState] = {}
+        for tid in task_slots:
+            records = []
+            for item in reference_candidates:
+                if item.task_id != tid or item.is_padding:
+                    continue
+                raw_vec, mask, _, _ = extract_raw_features(item, tasks[tid], self._registry)
+                records.append((raw_vec, mask))
+            states[tid] = self._fit_state_from_raw(records)
+        return states
+
+    def fit_and_encode_by_task(
+        self,
+        tasks: Mapping[str, ObservationTask],
+        reference_candidates: Sequence[FeedCandidate],
+        retain_states: bool = True,
+    ) -> tuple[dict[str, EncoderScaleState], tuple[EncodedFeedVector, ...]]:
+        """Per-task scaler fit plus encoding; raw features never retained across tasks.
+
+        Each task's calibration records are extracted, fitted, encoded and released
+        in turn, so peak memory scales with the largest task rather than the whole
+        batch, while every task still gets exactly its solo-run scaler. When
+        ``retain_states`` is False the per-task scalers are dropped as soon as their
+        task is encoded, which keeps peak memory close to a single global fit.
+        """
+        task_slots = tuple(dict.fromkeys(
+            item.task_id for item in reference_candidates
+            if item.task_id in tasks and not item.is_padding
+        ))
+        # Single-task fast path: one fit then one encode, matching the original layout.
+        if len(task_slots) <= 1:
+            state = self.fit_scale_state(tasks, reference_candidates)
+            encoded = self.encode_candidates(tasks, reference_candidates, state)
+            tid = next(iter(task_slots), "")
+            states = {tid: state} if tid else {}
+            return (states if retain_states else {}), encoded
+
+        by_task: dict[str, list[FeedCandidate]] = {}
+        for item in reference_candidates:
+            if item.task_id in tasks and not item.is_padding:
+                by_task.setdefault(item.task_id, []).append(item)
+
+        states: dict[str, EncoderScaleState] = {}
+        encoded: list[EncodedFeedVector] = []
+        for tid in task_slots:
+            task_items = by_task[tid]
+            task = tasks[tid]
+            records = []
+            for item in task_items:
+                raw_vec, mask, _, _ = extract_raw_features(item, task, self._registry)
+                records.append((raw_vec, mask))
+            state = self._fit_state_from_raw(records)
+            if state.encoder_version != self._registry.encoder_version:
+                raise ValueError(
+                    f"encoder version mismatch: {state.encoder_version} != {self._registry.encoder_version}"
+                )
+            if retain_states:
+                states[tid] = state
+            del records
+            for item in task_items:
+                encoded.append(self._encode_one(item, task, state))
+        return states, tuple(encoded)
 
     def encode_candidates(
         self,
@@ -183,21 +292,47 @@ class BandEncoderService:
             task = tasks.get(item.task_id)
             if task is None:
                 continue
-            raw_vec, mask, sent_hits, ext_hits = extract_raw_features(item, task, self._registry)
-            scaled = tuple(
-                0.0 if (not mask[i] or scale_state.zero_var_flags[i])
-                else max(-SCALE_CLIP_BOUND, min(SCALE_CLIP_BOUND, (raw_vec[i] - scale_state.means[i]) / scale_state.stds[i]))
-                for i in range(len(raw_vec))
-            )
-            encoded.append(
-                EncodedFeedVector(
-                    candidate_id=item.candidate_id, task_id=item.task_id, station_code=item.station_code,
-                    horn_id=item.horn_id, shard_id=item.shard_id, band_code=task.band_code,
-                    is_mmwave_rare=task.is_mmwave_rare, encoder_version=scale_state.encoder_version,
-                    raw_features=raw_vec, scaled_features=scaled, valid_mask=mask,
-                    sentinel_hits=sent_hits, extreme_clamped_hits=ext_hits,
-                    base_weight=item.weight, relevance_grade=item.relevance_grade,
-                    sys_temp_k_raw=item.sys_temp_k, xpol_db_raw=item.xpol_db, vswr_raw=item.vswr,
-                )
-            )
+            encoded.append(self._encode_one(item, task, scale_state))
         return tuple(encoded)
+
+    def encode_candidates_by_task(
+        self,
+        tasks: Mapping[str, ObservationTask],
+        candidates: Sequence[FeedCandidate],
+        scale_states: Mapping[str, EncoderScaleState],
+    ) -> tuple[EncodedFeedVector, ...]:
+        """Encode every candidate with its own task's scaler (mixed/solo parity)."""
+        encoded: list[EncodedFeedVector] = []
+        for item in candidates:
+            task = tasks.get(item.task_id)
+            if task is None:
+                continue
+            state = scale_states.get(item.task_id)
+            if state is None:
+                continue
+            encoded.append(self._encode_one(item, task, state))
+        return tuple(encoded)
+
+    def _encode_one(
+        self,
+        item: FeedCandidate,
+        task: ObservationTask,
+        scale_state: EncoderScaleState,
+    ) -> EncodedFeedVector:
+        if scale_state.encoder_version != self._registry.encoder_version:
+            raise ValueError(f"encoder version mismatch: {scale_state.encoder_version} != {self._registry.encoder_version}")
+        raw_vec, mask, sent_hits, ext_hits = extract_raw_features(item, task, self._registry)
+        scaled = tuple(
+            0.0 if (not mask[i] or scale_state.zero_var_flags[i])
+            else max(-SCALE_CLIP_BOUND, min(SCALE_CLIP_BOUND, (raw_vec[i] - scale_state.means[i]) / scale_state.stds[i]))
+            for i in range(len(raw_vec))
+        )
+        return EncodedFeedVector(
+            candidate_id=item.candidate_id, task_id=item.task_id, station_code=item.station_code,
+            horn_id=item.horn_id, shard_id=item.shard_id, band_code=task.band_code,
+            is_mmwave_rare=task.is_mmwave_rare, encoder_version=scale_state.encoder_version,
+            raw_features=raw_vec, scaled_features=scaled, valid_mask=mask,
+            sentinel_hits=sent_hits, extreme_clamped_hits=ext_hits,
+            base_weight=item.weight, relevance_grade=item.relevance_grade,
+            sys_temp_k_raw=item.sys_temp_k, xpol_db_raw=item.xpol_db, vswr_raw=item.vswr,
+        )

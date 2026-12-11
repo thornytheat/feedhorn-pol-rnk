@@ -153,8 +153,7 @@ class GainParityService:
             random.Random(901417).shuffle(input_seq)
 
         plan = self._catalog.prepare_batch(tasks, input_seq, batch_size=micro_batch_size, mode=part_mode)
-        scale_state = self._encoder.fit_scale_state(task_map, plan.canonical_order)
-        encoded = self._encoder.encode_candidates(task_map, plan.canonical_order, scale_state)
+        _, encoded = self._encoder.fit_and_encode_by_task(task_map, plan.canonical_order, retain_states=False)
         q_report = self._quarantine.evaluate_batch(encoded)
         enc_map = {v.candidate_id: v for v in encoded}
 
@@ -199,8 +198,7 @@ class GainParityService:
         task_map = build_task_index(tasks)
         t0 = time.perf_counter()
         plan = self._catalog.prepare_batch(tasks, candidates, batch_size=batch_size, mode="micro_batch")
-        scale_state = self._encoder.fit_scale_state(task_map, plan.canonical_order)
-        encoded = self._encoder.encode_candidates(task_map, plan.canonical_order, scale_state)
+        _, encoded = self._encoder.fit_and_encode_by_task(task_map, plan.canonical_order, retain_states=False)
         q_report = self._quarantine.evaluate_batch(encoded)
         enc_map = {v.candidate_id: v for v in encoded}
         ranker = PolRankerService(encoder_version=self._encoder.encoder_version)
